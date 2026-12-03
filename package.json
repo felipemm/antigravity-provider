@@ -1,7 +1,7 @@
 {
   "name": "@felipemm/antigravity-provider",
-  "version": "0.1.0",
-  "description": "Run eve agents on Google Antigravity through the local agy CLI over ACP \u2014 no API key, no OAuth token handling \u2014 with a human-approval bridge.",
+  "version": "0.1.1",
+  "description": "Run eve agents on Google Antigravity through the local agy CLI over ACP — no API key, no OAuth token handling — with a human-approval bridge.",
   "type": "module",
   "license": "MIT",
   "author": "Felipe Matos <github@felipematos.com>",
