@@ -1,0 +1,470 @@
+import type {
+  LanguageModelV4,
+  LanguageModelV4CallOptions,
+  LanguageModelV4Content,
+  LanguageModelV4FinishReason,
+  LanguageModelV4Prompt,
+  LanguageModelV4StreamPart,
+  LanguageModelV4StreamResult,
+  LanguageModelV4Usage,
+  SharedV4Warning,
+} from "@ai-sdk/provider";
+import {
+  AgyAcpClient,
+  type AgyAcpClientOptions,
+  type PendingPermission,
+  type SessionUpdate,
+} from "./client.js";
+import { flattenPrompt } from "./prompt.js";
+
+const TEXT_ID = "agy-text";
+const REASONING_ID = "agy-reasoning";
+const DEFAULT_APPROVAL_TOOL = "agy_permission";
+
+export interface AgyAcpModelOptions extends AgyAcpClientOptions {
+  /** agy model slug, e.g. `gemini-4-argon-high` (see `agy models`). */
+  modelId: string;
+  /** Label reported to eve for telemetry. Defaults to `agy-acp`. */
+  provider?: string;
+  /**
+   * Name of the eve tool that brokers agy permission requests. It must exist in
+   * `agent/tools/` with `approval: always()` so the turn pauses for a person.
+   */
+  approvalTool?: string;
+}
+
+export interface AgyAcpModel extends LanguageModelV4 {
+  readonly client: AgyAcpClient;
+  /** Terminate the `agy acp` child process. */
+  close(): Promise<void>;
+}
+
+/** Input of the `agy_permission` broker tool call. */
+interface ApprovalInput {
+  sessionId: string;
+  requestId: number | string;
+  toolName: string;
+  toolKind?: string;
+  toolInput?: unknown;
+  options: Array<{ optionId: string; name?: string; kind?: string }>;
+}
+
+interface ToolCallInfo {
+  title?: string;
+  kind?: string;
+  rawInput?: unknown;
+}
+
+interface SuspendedTurn {
+  prompt: Promise<{ stopReason: string }>;
+  permission: PendingPermission;
+}
+
+interface Resume {
+  sessionId: string;
+  requestId: number | string;
+  approved: boolean;
+}
+
+/**
+ * An AI SDK `LanguageModelV4` backed by the Antigravity CLI's ACP server.
+ *
+ * `doGenerate`/`doStream` spawn `agy acp` and speak JSON-RPC to it directly; there
+ * is no bridge service and no OAuth token handling.
+ *
+ * agy is itself an agent loop with its own tools, so this is "agy as the brain".
+ * When agy asks permission for one of its tools we do not answer it: we emit a
+ * client-executed `agy_permission` tool call and end the model response, leaving
+ * the ACP turn pending. eve pauses that call for human approval; on the next
+ * model call we answer ACP and continue the same turn.
+ */
+export function createAgyAcpModel(options: AgyAcpModelOptions): AgyAcpModel {
+  const approvalTool = options.approvalTool ?? DEFAULT_APPROVAL_TOOL;
+  const client = new AgyAcpClient({ ...options, deferPermissions: true });
+  /** ACP turns waiting on a person, keyed by ACP session id. */
+  const suspended = new Map<string, SuspendedTurn>();
+  /** Latest ACP tool-call activity per session, used to label approvals. */
+  const toolCalls = new Map<string, ToolCallInfo>();
+
+  async function openSession(call: LanguageModelV4CallOptions): Promise<string> {
+    await client.start();
+    const sessionId = await client.newSession();
+    await setOption(client, sessionId, "model", options.modelId);
+    const thinking = thinkingFor(call.reasoning);
+    if (thinking) await setOption(client, sessionId, "thinking", thinking);
+    return sessionId;
+  }
+
+  function trackToolCalls(update: SessionUpdate, sessionId: string): void {
+    if (update.sessionUpdate !== "tool_call") return;
+    toolCalls.set(sessionId, {
+      title: typeof update.title === "string" ? update.title : undefined,
+      kind: typeof update.kind === "string" ? update.kind : undefined,
+      rawInput: update.rawInput,
+    });
+  }
+
+  function approvalInput(sessionId: string, permission: PendingPermission): ApprovalInput {
+    const info = toolCalls.get(sessionId);
+    return {
+      sessionId,
+      requestId: permission.jsonrpcId,
+      toolName: info?.title ?? permission.toolCall?.title ?? "agy tool",
+      toolKind: info?.kind ?? permission.toolCall?.kind,
+      toolInput: info?.rawInput,
+      options: permission.options.map((option) => ({
+        optionId: option.optionId,
+        name: option.name,
+        kind: option.kind,
+      })),
+    };
+  }
+
+  function makeStream(
+    sessionId: string,
+    prompt: Promise<{ stopReason: string }>,
+    warnings: SharedV4Warning[],
+  ): LanguageModelV4StreamResult {
+    const stream = new ReadableStream<LanguageModelV4StreamPart>({
+      start: async (controller) => {
+        controller.enqueue({ type: "stream-start", warnings });
+        let closed = false;
+        let textStarted = false;
+        let reasoningStarted = false;
+
+        const off = client.onUpdate(sessionId, (update) => {
+          if (closed) return;
+          trackToolCalls(update, sessionId);
+          const text = chunkText(update);
+          if (text.length === 0) return;
+          if (update.sessionUpdate === "agent_message_chunk") {
+            if (!textStarted) {
+              controller.enqueue({ type: "text-start", id: TEXT_ID });
+              textStarted = true;
+            }
+            controller.enqueue({ type: "text-delta", id: TEXT_ID, delta: text });
+          } else if (update.sessionUpdate === "agent_thought_chunk") {
+            if (!reasoningStarted) {
+              controller.enqueue({ type: "reasoning-start", id: REASONING_ID });
+              reasoningStarted = true;
+            }
+            controller.enqueue({ type: "reasoning-delta", id: REASONING_ID, delta: text });
+          }
+        });
+
+        const waiter = client.nextPermission(sessionId);
+        try {
+          const outcome = await Promise.race([
+            prompt.then((result) => ({ kind: "done" as const, stopReason: result.stopReason })),
+            waiter.promise.then((permission) => ({ kind: "permission" as const, permission })),
+          ]);
+          off();
+
+          if (outcome.kind === "done") {
+            waiter.cancel();
+            suspended.delete(sessionId);
+            if (textStarted) controller.enqueue({ type: "text-end", id: TEXT_ID });
+            if (reasoningStarted) controller.enqueue({ type: "reasoning-end", id: REASONING_ID });
+            controller.enqueue({
+              type: "finish",
+              usage: emptyUsage(),
+              finishReason: mapStopReason(outcome.stopReason),
+            });
+          } else {
+            // Leave the ACP turn pending; eve resumes it after the approval.
+            suspended.set(sessionId, { prompt, permission: outcome.permission });
+            const input = approvalInput(sessionId, outcome.permission);
+            const toolCallId = `agy-approval-${outcome.permission.jsonrpcId}`;
+            const encoded = JSON.stringify(input);
+            controller.enqueue({
+              type: "tool-input-start",
+              id: toolCallId,
+              toolName: approvalTool,
+              dynamic: true,
+            });
+            controller.enqueue({ type: "tool-input-delta", id: toolCallId, delta: encoded });
+            controller.enqueue({ type: "tool-input-end", id: toolCallId });
+            controller.enqueue({
+              type: "tool-call",
+              toolCallId,
+              toolName: approvalTool,
+              input: encoded,
+            });
+            controller.enqueue({
+              type: "finish",
+              usage: emptyUsage(),
+              finishReason: { unified: "tool-calls", raw: "permission-required" },
+            });
+          }
+        } catch (error) {
+          off();
+          waiter.cancel();
+          suspended.delete(sessionId);
+          controller.enqueue({ type: "error", error });
+        } finally {
+          closed = true;
+          controller.close();
+        }
+      },
+      cancel: () => {
+        void client.cancel(sessionId);
+      },
+    });
+
+    return { stream };
+  }
+
+  return {
+    specificationVersion: "v4",
+    provider: options.provider ?? "agy-acp",
+    modelId: options.modelId,
+    supportedUrls: {},
+    client,
+    close: () => client.close(),
+
+    async doGenerate(call: LanguageModelV4CallOptions) {
+      const warnings = unsupportedWarnings(call, approvalTool);
+      const resume = findApprovalResume(call.prompt, approvalTool);
+
+      if (resume) {
+        const entry = suspended.get(resume.sessionId);
+        if (!entry) throw new Error(`agy-acp: no pending turn for session ${resume.sessionId}`);
+        client.respondPermission(entry.permission, resume.approved ? "allow" : "deny");
+        let text = "";
+        let reasoning = "";
+        const off = client.onUpdate(resume.sessionId, (update) => {
+          trackToolCalls(update, resume.sessionId);
+          if (update.sessionUpdate === "agent_message_chunk") text += chunkText(update);
+          else if (update.sessionUpdate === "agent_thought_chunk") reasoning += chunkText(update);
+        });
+        let stopReason = "end_turn";
+        try {
+          ({ stopReason } = await entry.prompt);
+        } finally {
+          off();
+          suspended.delete(resume.sessionId);
+        }
+        const content: LanguageModelV4Content[] = [];
+        if (reasoning.length > 0) content.push({ type: "reasoning", text: reasoning });
+        if (text.length > 0) content.push({ type: "text", text });
+        return {
+          content,
+          finishReason: mapStopReason(stopReason),
+          usage: emptyUsage(),
+          warnings,
+          response: { timestamp: new Date(), modelId: options.modelId },
+        };
+      }
+
+      const sessionId = await openSession(call);
+      const prompt = client.prompt(sessionId, flattenPrompt(call.prompt), call.abortSignal);
+      const waiter = client.nextPermission(sessionId);
+      let text = "";
+      let reasoning = "";
+      const off = client.onUpdate(sessionId, (update) => {
+        trackToolCalls(update, sessionId);
+        if (update.sessionUpdate === "agent_message_chunk") text += chunkText(update);
+        else if (update.sessionUpdate === "agent_thought_chunk") reasoning += chunkText(update);
+      });
+
+      try {
+        const outcome = await Promise.race([
+          prompt.then((result) => ({ kind: "done" as const, stopReason: result.stopReason })),
+          waiter.promise.then((permission) => ({ kind: "permission" as const, permission })),
+        ]);
+        if (outcome.kind === "permission") {
+          suspended.set(sessionId, { prompt, permission: outcome.permission });
+          const input = approvalInput(sessionId, outcome.permission);
+          return {
+            content: [
+              {
+                type: "tool-call",
+                toolCallId: `agy-approval-${outcome.permission.jsonrpcId}`,
+                toolName: approvalTool,
+                input: JSON.stringify(input),
+              },
+            ],
+            finishReason: { unified: "tool-calls", raw: "permission-required" },
+            usage: emptyUsage(),
+            warnings,
+            response: { timestamp: new Date(), modelId: options.modelId },
+          };
+        }
+        waiter.cancel();
+        suspended.delete(sessionId);
+        const content: LanguageModelV4Content[] = [];
+        if (reasoning.length > 0) content.push({ type: "reasoning", text: reasoning });
+        if (text.length > 0) content.push({ type: "text", text });
+        return {
+          content,
+          finishReason: mapStopReason(outcome.stopReason),
+          usage: emptyUsage(),
+          warnings,
+          response: { timestamp: new Date(), modelId: options.modelId },
+        };
+      } finally {
+        off();
+      }
+    },
+
+    async doStream(call: LanguageModelV4CallOptions) {
+      const warnings = unsupportedWarnings(call, approvalTool);
+      const resume = findApprovalResume(call.prompt, approvalTool);
+
+      if (resume) {
+        const entry = suspended.get(resume.sessionId);
+        if (!entry) throw new Error(`agy-acp: no pending turn for session ${resume.sessionId}`);
+        client.respondPermission(entry.permission, resume.approved ? "allow" : "deny");
+        return makeStream(resume.sessionId, entry.prompt, warnings);
+      }
+
+      const sessionId = await openSession(call);
+      const prompt = client.prompt(sessionId, flattenPrompt(call.prompt), call.abortSignal);
+      // Attach a no-op catch so a later rejection is not reported as unhandled
+      // while the turn waits on a person.
+      prompt.catch(() => {});
+      return makeStream(sessionId, prompt, warnings);
+    },
+  };
+}
+
+/** Find the AI SDK tool call/result pair for our approval broker, if present. */
+function findApprovalResume(prompt: LanguageModelV4Prompt, approvalTool: string): Resume | undefined {
+  let callId: string | undefined;
+  let sessionId: string | undefined;
+  let requestId: number | string | undefined;
+  let approved: boolean | undefined;
+
+  for (const message of prompt) {
+    if (message.role !== "assistant" && message.role !== "tool") continue;
+    for (const part of message.content) {
+      if (part.type === "tool-call" && part.toolName === approvalTool) {
+        const parsed = parseApprovalInput(part.input);
+        if (!parsed) continue;
+        callId = part.toolCallId;
+        sessionId = parsed.sessionId;
+        requestId = parsed.requestId;
+      } else if (
+        part.type === "tool-result" &&
+        part.toolName === approvalTool &&
+        part.toolCallId === callId
+      ) {
+        approved = part.output.type !== "execution-denied";
+      }
+    }
+  }
+
+  if (callId === undefined || sessionId === undefined || requestId === undefined) return undefined;
+  if (approved === undefined) return undefined;
+  return { sessionId, requestId, approved };
+}
+
+function parseApprovalInput(input: unknown): ApprovalInput | undefined {
+  const value = typeof input === "string" ? safeParse(input) : input;
+  if (typeof value !== "object" || value === null) return undefined;
+  const candidate = value as Partial<ApprovalInput>;
+  if (typeof candidate.sessionId !== "string") return undefined;
+  if (typeof candidate.requestId !== "number" && typeof candidate.requestId !== "string") {
+    return undefined;
+  }
+  return candidate as ApprovalInput;
+}
+
+function safeParse(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}
+
+async function setOption(
+  client: AgyAcpClient,
+  sessionId: string,
+  configId: string,
+  value: string,
+): Promise<void> {
+  try {
+    await client.setConfigOption(sessionId, configId, value);
+  } catch {
+    // The option id is a server detail; ignore an unknown-option error.
+  }
+}
+
+function thinkingFor(reasoning: LanguageModelV4CallOptions["reasoning"]): string | undefined {
+  switch (reasoning) {
+    case "minimal":
+    case "low":
+      return "Low";
+    case "medium":
+      return "Medium";
+    case "high":
+      return "High";
+    case "xhigh":
+      return "Extra";
+    case "max":
+      return "Max";
+    default:
+      return undefined;
+  }
+}
+
+function chunkText(update: SessionUpdate): string {
+  const content = update.content;
+  if (
+    typeof content === "object" &&
+    content !== null &&
+    (content as { type?: string }).type === "text"
+  ) {
+    return String((content as { text?: unknown }).text ?? "");
+  }
+  if (typeof update.text === "string") return update.text;
+  return "";
+}
+
+function mapStopReason(raw: string): LanguageModelV4FinishReason {
+  switch (raw) {
+    case "end_turn":
+      return { unified: "stop", raw };
+    case "max_tokens":
+    case "max_turn_requests":
+      return { unified: "length", raw };
+    case "refusal":
+      return { unified: "content-filter", raw };
+    case "cancelled":
+      // "interrupted" is not in every @ai-sdk/provider release; "other" is.
+      return { unified: "other", raw };
+    default:
+      return { unified: "other", raw };
+  }
+}
+
+function emptyUsage(): LanguageModelV4Usage {
+  return {
+    inputTokens: { total: undefined, noCache: undefined, cacheRead: undefined, cacheWrite: undefined },
+    outputTokens: { total: undefined, text: undefined, reasoning: undefined },
+  };
+}
+
+function unsupportedWarnings(
+  call: LanguageModelV4CallOptions,
+  approvalTool: string,
+): SharedV4Warning[] {
+  const warnings: SharedV4Warning[] = [];
+  const otherTools = (call.tools ?? []).filter((tool) => tool.name !== approvalTool);
+  if (otherTools.length > 0) {
+    warnings.push({
+      type: "unsupported",
+      feature: "tools",
+      details: `agy runs its own agent loop; ${otherTools.length} eve tool definition(s) are not forwarded. Only "${approvalTool}" is used, to gate agy's own tool calls.`,
+    });
+  }
+  if (call.responseFormat && call.responseFormat.type === "json") {
+    warnings.push({
+      type: "unsupported",
+      feature: "responseFormat",
+      details: "Structured output is not enforced for the agy model.",
+    });
+  }
+  return warnings;
+}
