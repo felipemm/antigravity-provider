@@ -1,26 +1,33 @@
 name: Publish
 
 on:
-  release:
-    types: [published]
+  push:
+    tags: ["v*"]
   workflow_dispatch:
 
+# Trusted publishing (OIDC): no long-lived npm token.
+# npm 2FA-bypass tokens lose direct publishing around January 2027, so this
+# workflow authenticates with a short-lived OIDC token instead.
+#
+# One-time setup on npmjs.com: package -> Settings -> Trusted publishing
+#   Organization or user: felipemm
+#   Repository:           antigravity-provider
+#   Workflow filename:    publish.yml
+#   Allowed actions:      enable "npm publish" (npm stage publish is always on)
 permissions:
+  id-token: write # required for OIDC
   contents: read
-  id-token: write # npm provenance
 
 jobs:
   publish:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
         with:
-          node-version: 24
+          node-version: "24"
           registry-url: https://registry.npmjs.org
-          cache: npm
+          package-manager-cache: false # never use caching in release builds
       - run: npm ci
       - run: npm test
-      - run: npm publish --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - run: npm publish
