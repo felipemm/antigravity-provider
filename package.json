@@ -50,12 +50,12 @@
     "./package.json": "./package.json"
   },
   "scripts": {
-    "build": "npm run clean && tsc -p tsconfig.json",
+    "build": "node scripts/clean.mjs && tsc -p tsconfig.json",
+    "clean": "node scripts/clean.mjs",
     "test": "npm run build && node --test",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "prepare": "npm run build",
-    "prepublishOnly": "npm test",
-    "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\""
+    "prepare": "node scripts/clean.mjs && tsc -p tsconfig.json",
+    "prepublishOnly": "npm test"
   },
   "peerDependencies": {
     "@ai-sdk/provider": "^4.0.0",
