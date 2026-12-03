@@ -1,7 +1,7 @@
 {
   "name": "antigravity-provider",
   "version": "0.1.0",
-  "description": "Antigravity (agy over ACP) and GenPlat models for eve agents, with a per-turn model router and an approval bridge.",
+  "description": "Run eve agents on Google Antigravity through the local agy CLI over ACP \u2014 no API key, no OAuth token handling \u2014 with a human-approval bridge.",
   "type": "module",
   "license": "MIT",
   "author": "Felipe Matos <github@felipematos.com>",
@@ -50,14 +50,12 @@
     "./package.json": "./package.json"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "npm run clean && tsc -p tsconfig.json",
     "test": "npm run build && node --test",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "prepare": "tsc -p tsconfig.json",
-    "prepublishOnly": "npm test"
-  },
-  "dependencies": {
-    "@ai-sdk/openai": "^4.0.93"
+    "prepare": "npm run build",
+    "prepublishOnly": "npm test",
+    "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\""
   },
   "peerDependencies": {
     "@ai-sdk/provider": "^4.0.0",

@@ -1,13 +1,12 @@
 # antigravity-provider
 
 Run an [eve](https://github.com/vercel/eve) agent on **Google Antigravity** through
-the local `agy` CLI over the Agent Client Protocol (ACP) — no API key, no OAuth
-token handling — or on **GenPlat** (any OpenAI-compatible gateway), switchable per
-turn from your own UI.
+the local `agy` CLI over the Agent Client Protocol (ACP). No API key, no OAuth
+token handling: `agy` keeps its own Google sign-in and the harness stays
+unmodified.
 
 ```
-your eve app ──▶ eve agent ──▶ model router ──┬─ agy-acp  → `agy acp` over stdio
-                                              └─ genplat  → OpenAI-compatible gateway
+your eve app ──▶ eve agent ──▶ antigravity-provider ──▶ `agy acp` over stdio
 ```
 
 ## Install
@@ -17,27 +16,22 @@ pnpm add antigravity-provider
 ```
 
 `eve`, `zod`, and `@ai-sdk/provider` are optional peers: install them if you use
-the tool factory or the providers' types (a normal eve project already has all
-three).
+the tool factory (a normal eve project already has all three).
 
-## Wire it into an eve project
+## Use it in an eve project
 
-**1. Use the model** — `agent/agent.ts`:
+**1. Set the model** — `agent/agent.ts`:
 
 ```ts
 import { defineAgent } from "eve";
-import { createRouterModel } from "antigravity-provider";
+import { createAgyAcpModel } from "antigravity-provider";
 
 export default defineAgent({
-  model: createRouterModel({
-    agy: {
-      modelId: process.env.AGY_MODEL ?? "gemini-4-neon-high",
-      // Override for a mock or a wrapper; default is `agy acp`.
-      command: process.env.AGY_ACP_COMMAND,
-      args: process.env.AGY_ACP_ARGS?.split(" ").filter(Boolean),
-    },
-    // Optional: which provider serves turns that carry no selection.
-    // defaultSelection: { provider: "genplat", model: "your-model" },
+  model: createAgyAcpModel({
+    modelId: process.env.AGY_MODEL ?? "gemini-4-neon-high",
+    // Override for a mock or a wrapper; the default is `agy acp`.
+    command: process.env.AGY_ACP_COMMAND,
+    args: process.env.AGY_ACP_ARGS?.split(" ").filter(Boolean),
   }),
   // agy model ids are not in eve's AI Gateway catalog.
   modelContextWindowTokens: 200_000,
@@ -53,22 +47,13 @@ import { defineAgyPermissionTool } from "antigravity-provider";
 export default defineAgyPermissionTool();
 ```
 
-Without this file, agy still runs its own tools, but nobody gets asked first. With
+Without this file, agy still runs its own tools, but nobody is asked first. With
 it, every permission request pauses the turn for Approve/Deny in whatever UI your
-channel exposes.
+channel exposes, and the same ACP turn resumes afterwards.
 
-**3. Offer a model picker (optional)** — the client puts the chosen model in eve's
-per-turn `clientContext`, and the router reads it back:
-
-```ts
-// client component — browser-safe entry point, no Node imports
-import { createModelClientContext, type ModelSelection } from "antigravity-provider/selection";
-
-await agent.send(text, { clientContext: createModelClientContext(selection) });
-```
+**3. List models for a picker (optional)** — `app/api/models/route.ts`:
 
 ```ts
-// server route, e.g. app/api/models/route.ts — models-only entry point
 import { listModels } from "antigravity-provider/models";
 
 export async function GET() {
@@ -76,24 +61,74 @@ export async function GET() {
 }
 ```
 
-`listModels()` runs `agy models` (cached for a minute) and adds the GenPlat models
-from `GENPLAT_MODELS`. Each entry is `{ key, provider, model, label, group, available }`.
-The selection is stripped before it reaches a model.
+`listModels()` runs `agy models` (cached for a minute) and falls back to a short
+built-in list. Each entry is `{ key, provider, model, label, group, available }`.
+
+## Choose the model per turn (optional)
+
+The package exports the selection contract, so a picker can change models
+mid-session without any server state. The client puts the choice in eve's
+per-turn `clientContext`:
+
+```ts
+// client component — browser-safe entry point, no Node imports
+import { createModelClientContext, type ModelSelection } from "antigravity-provider/selection";
+
+await agent.send(text, { clientContext: createModelClientContext({ provider: "agy", model: slug }) });
+```
+
+On the agent side, pick the model instance from that selection before the call.
+`createAgyAcpModel` instances are cheap and cached by slug:
+
+```ts
+// agent/agent.ts
+import { createAgyAcpModel, readModelSelection, stripClientContext } from "antigravity-provider";
+import type { LanguageModelV4 } from "@ai-sdk/provider";
+
+const models = new Map<string, LanguageModelV4>();
+const modelFor = (slug: string) => {
+  let model = models.get(slug);
+  if (!model) {
+    model = createAgyAcpModel({ modelId: slug });
+    models.set(slug, model);
+  }
+  return model;
+};
+
+export default defineAgent({
+  model: {
+    specificationVersion: "v4",
+    provider: "agy",
+    modelId: "router",
+    supportedUrls: {},
+    doGenerate: (call) =>
+      modelFor(readModelSelection(call.prompt)?.model ?? "gemini-4-neon-high").doGenerate({
+        ...call,
+        prompt: stripClientContext(call.prompt),
+      }),
+    doStream: (call) =>
+      modelFor(readModelSelection(call.prompt)?.model ?? "gemini-4-neon-high").doStream({
+        ...call,
+        prompt: stripClientContext(call.prompt),
+      }),
+  },
+});
+```
+
+Other providers compose the same way: route to your own instance when the
+selection names it, and delegate to Antigravity otherwise.
 
 ## Requirements
 
 - Node 24+
-- The Antigravity CLI, signed in once: `agy --version`, `agy acp --login`
-- For GenPlat (optional): `GENPLAT_BASE_URL` (or `OPENAI_BASE_URL` /
-  `LITELLM_PROXY_API_BASE`) and `GENPLAT_API_KEY` (or `REQUESTER_TOKEN` /
-  `LITELLM_PROXY_API_KEY`)
+- The Antigravity CLI, signed in once: `agy --version`, then `agy acp --login`
 
 ## Entry points
 
 | Import | Contents | Safe in the browser |
 | --- | --- | --- |
-| `antigravity-provider` | everything: model, router, providers, tool factory | no |
-| `antigravity-provider/models` | `listModels`, router, provider config | no |
+| `antigravity-provider` | `createAgyAcpModel`, `AgyAcpClient`, `flattenPrompt`, `listModels`, selection helpers, `defineAgyPermissionTool` | no |
+| `antigravity-provider/models` | `listModels` and the selection helpers, without the eve tool | no |
 | `antigravity-provider/selection` | `ModelSelection`, `createModelClientContext`, parsing helpers | **yes** |
 | `antigravity-provider/agy-permission` | `defineAgyPermissionTool` | no |
 
@@ -105,7 +140,6 @@ The selection is stripped before it reaches a model.
 | `AGY_ACP_ARGS` | `acp` | arguments after the executable |
 | `AGY_ACP_CWD` | `process.cwd()` | `session/new.cwd` |
 | `AGY_CONTEXT_WINDOW_TOKENS` | `200000` | reported to eve |
-| `GENPLAT_MODELS` | — | comma-separated ids for `listModels()` |
 
 ## Notes
 
@@ -122,7 +156,6 @@ The selection is stripped before it reaches a model.
 ```bash
 npm install          # runs prepare -> builds dist
 npm test             # node --test against the built dist
-npm run build
 npm pack --dry-run   # inspect what would be published
 ```
 
@@ -134,5 +167,4 @@ git push --follow-tags
 ```
 
 `.github/workflows/publish.yml` then publishes to npm from the release, with
-provenance, using the `NPM_TOKEN` repository secret. Add that secret first
-(npm → Access Tokens → Automation, or Granular with publish access).
+provenance, using the `NPM_TOKEN` repository secret. Add that secret first.

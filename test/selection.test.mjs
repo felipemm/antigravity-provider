@@ -36,10 +36,10 @@ describe("readModelSelection", () => {
   it("takes the last selection when several are present", () => {
     const prompt = [
       contextMessage({ model: selection }),
-      contextMessage({ model: { provider: "genplat", model: "some-model" } }),
+      contextMessage({ model: { provider: "other", model: "some-model" } }),
     ];
 
-    assert.deepEqual(readModelSelection(prompt), { provider: "genplat", model: "some-model" });
+    assert.deepEqual(readModelSelection(prompt), { provider: "other", model: "some-model" });
   });
 });
 

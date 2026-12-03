@@ -10,7 +10,7 @@ export const CLIENT_CONTEXT_PREFIX = "Client context:";
 
 /** A type alias (not an interface) so it stays assignable to JsonObject. */
 export type ModelSelection = {
-  /** `"agy"` for Antigravity, `"genplat"` for the GenPlat OpenAI-compatible gateway. */
+  /** Provider key, e.g. `"agy"` for Antigravity. */
   provider: string;
   /** Provider-specific model id, e.g. `gemini-4-neon-high`. */
   model: string;
