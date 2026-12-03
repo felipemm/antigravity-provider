@@ -1,4 +1,4 @@
-# antigravity-provider
+# @felipemm/antigravity-provider
 
 Run an [eve](https://github.com/vercel/eve) agent on **Google Antigravity** through
 the local `agy` CLI over the Agent Client Protocol (ACP). No API key, no OAuth
@@ -6,13 +6,13 @@ token handling: `agy` keeps its own Google sign-in and the harness stays
 unmodified.
 
 ```
-your eve app ──▶ eve agent ──▶ antigravity-provider ──▶ `agy acp` over stdio
+your eve app ──▶ eve agent ──▶ @felipemm/antigravity-provider ──▶ `agy acp` over stdio
 ```
 
 ## Install
 
 ```bash
-pnpm add antigravity-provider
+pnpm add @felipemm/antigravity-provider
 ```
 
 `eve`, `zod`, and `@ai-sdk/provider` are optional peers: install them if you use
@@ -24,7 +24,7 @@ the tool factory (a normal eve project already has all three).
 
 ```ts
 import { defineAgent } from "eve";
-import { createAgyAcpModel } from "antigravity-provider";
+import { createAgyAcpModel } from "@felipemm/antigravity-provider";
 
 export default defineAgent({
   model: createAgyAcpModel({
@@ -42,7 +42,7 @@ export default defineAgent({
 **2. Broker agy's tool permissions** — `agent/tools/agy_permission.ts`:
 
 ```ts
-import { defineAgyPermissionTool } from "antigravity-provider";
+import { defineAgyPermissionTool } from "@felipemm/antigravity-provider";
 
 export default defineAgyPermissionTool();
 ```
@@ -54,7 +54,7 @@ channel exposes, and the same ACP turn resumes afterwards.
 **3. List models for a picker (optional)** — `app/api/models/route.ts`:
 
 ```ts
-import { listModels } from "antigravity-provider/models";
+import { listModels } from "@felipemm/antigravity-provider/models";
 
 export async function GET() {
   return Response.json({ models: await listModels() });
@@ -72,7 +72,7 @@ per-turn `clientContext`:
 
 ```ts
 // client component — browser-safe entry point, no Node imports
-import { createModelClientContext, type ModelSelection } from "antigravity-provider/selection";
+import { createModelClientContext, type ModelSelection } from "@felipemm/antigravity-provider/selection";
 
 await agent.send(text, { clientContext: createModelClientContext({ provider: "agy", model: slug }) });
 ```
@@ -82,7 +82,7 @@ On the agent side, pick the model instance from that selection before the call.
 
 ```ts
 // agent/agent.ts
-import { createAgyAcpModel, readModelSelection, stripClientContext } from "antigravity-provider";
+import { createAgyAcpModel, readModelSelection, stripClientContext } from "@felipemm/antigravity-provider";
 import type { LanguageModelV4 } from "@ai-sdk/provider";
 
 const models = new Map<string, LanguageModelV4>();
@@ -127,10 +127,10 @@ selection names it, and delegate to Antigravity otherwise.
 
 | Import | Contents | Safe in the browser |
 | --- | --- | --- |
-| `antigravity-provider` | `createAgyAcpModel`, `AgyAcpClient`, `flattenPrompt`, `listModels`, selection helpers, `defineAgyPermissionTool` | no |
-| `antigravity-provider/models` | `listModels` and the selection helpers, without the eve tool | no |
-| `antigravity-provider/selection` | `ModelSelection`, `createModelClientContext`, parsing helpers | **yes** |
-| `antigravity-provider/agy-permission` | `defineAgyPermissionTool` | no |
+| `@felipemm/antigravity-provider` | `createAgyAcpModel`, `AgyAcpClient`, `flattenPrompt`, `listModels`, selection helpers, `defineAgyPermissionTool` | no |
+| `@felipemm/antigravity-provider/models` | `listModels` and the selection helpers, without the eve tool | no |
+| `@felipemm/antigravity-provider/selection` | `ModelSelection`, `createModelClientContext`, parsing helpers | **yes** |
+| `@felipemm/antigravity-provider/agy-permission` | `defineAgyPermissionTool` | no |
 
 ## Environment
 

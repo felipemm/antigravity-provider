@@ -1,5 +1,5 @@
 {
-  "name": "antigravity-provider",
+  "name": "@felipemm/antigravity-provider",
   "version": "0.1.0",
   "description": "Run eve agents on Google Antigravity through the local agy CLI over ACP \u2014 no API key, no OAuth token handling \u2014 with a human-approval bridge.",
   "type": "module",
