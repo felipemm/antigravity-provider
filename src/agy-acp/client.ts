@@ -19,6 +19,21 @@ export interface PermissionRequest {
   options?: Array<{ optionId: string; name?: string; kind?: string }>;
 }
 
+/**
+ * A selectable session option agy advertises (today: `model`, `thought_level`).
+ * The `options[].value` is what `session/set_config_option` accepts — note that
+ * it is not the same as `options[].name`, which is only a display label (agy
+ * labels the `xhigh` value "Extra").
+ */
+export interface SessionConfigOption {
+  id: string;
+  name?: string;
+  category?: string;
+  type?: string;
+  currentValue?: string;
+  options?: Array<{ value: string; name?: string }>;
+}
+
 export interface AgyAcpClientOptions {
   /** Executable to run. Defaults to `agy`. */
   command?: string;
@@ -63,6 +78,7 @@ export class AgyAcpClient {
   #updates = new Map<string, Set<(update: SessionUpdate) => void>>();
   #queuedPermissions = new Map<string, PendingPermission[]>();
   #permissionWaiters = new Map<string, Array<(permission: PendingPermission) => void>>();
+  #configOptions = new Map<string, SessionConfigOption[]>();
   #authMethods: Array<Record<string, unknown>> = [];
   #agentCapabilities: Record<string, unknown> = {};
   #stderrTail: string[] = [];
@@ -81,6 +97,14 @@ export class AgyAcpClient {
 
   get stderrTail(): string {
     return this.#stderrTail.join("");
+  }
+
+  /**
+   * Session options agy last advertised for a session, from `session/new` or any
+   * later `config_option_update`. Empty until agy reports them.
+   */
+  configOptions(sessionId: string): readonly SessionConfigOption[] {
+    return this.#configOptions.get(sessionId) ?? [];
   }
 
   /** Spawn `agy acp` and complete the ACP `initialize` handshake. Idempotent. */
@@ -139,14 +163,36 @@ export class AgyAcpClient {
     const result = (await this.request("session/new", {
       cwd: cwd ?? this.#options.cwd ?? process.cwd(),
       mcpServers: [],
-    })) as { sessionId?: string };
+    })) as { sessionId?: string; configOptions?: SessionConfigOption[] };
     if (!result?.sessionId) throw new Error("agy acp: session/new returned no sessionId");
+    this.#rememberConfigOptions(result.sessionId, result.configOptions);
     return result.sessionId;
   }
 
-  /** Set an ACP session config option (agy exposes `model` and thinking level this way). */
-  async setConfigOption(sessionId: string, configId: string, value: string | boolean): Promise<void> {
-    await this.request("session/set_config_option", { sessionId, configId, value });
+  /**
+   * Set an ACP session config option (agy exposes `model` and `thought_level`
+   * this way) and return the options agy advertises afterwards, which is how the
+   * caller learns what the newly selected model accepts.
+   */
+  async setConfigOption(
+    sessionId: string,
+    configId: string,
+    value: string | boolean,
+  ): Promise<readonly SessionConfigOption[]> {
+    const result = (await this.request("session/set_config_option", {
+      sessionId,
+      configId,
+      value,
+    })) as { configOptions?: SessionConfigOption[] } | undefined;
+    this.#rememberConfigOptions(sessionId, result?.configOptions);
+    return this.configOptions(sessionId);
+  }
+
+  #rememberConfigOptions(
+    sessionId: string,
+    options: SessionConfigOption[] | undefined,
+  ): void {
+    if (options && options.length > 0) this.#configOptions.set(sessionId, options);
   }
 
   /** Subscribe to `session/update` notifications for one session. */
@@ -308,6 +354,12 @@ export class AgyAcpClient {
     if (method === "session/update") {
       const params = message.params as { sessionId?: string; update?: SessionUpdate } | undefined;
       if (!params?.sessionId || !params.update) return;
+      if (params.update.sessionUpdate === "config_option_update") {
+        this.#rememberConfigOptions(
+          params.sessionId,
+          params.update.configOptions as SessionConfigOption[] | undefined,
+        );
+      }
       for (const listener of this.#updates.get(params.sessionId) ?? []) listener(params.update);
     }
   }

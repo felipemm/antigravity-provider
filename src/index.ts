@@ -18,6 +18,7 @@ export type {
   AgyAcpClientOptions,
   PendingPermission,
   PermissionRequest,
+  SessionConfigOption,
   SessionUpdate,
 } from "./agy-acp/client.js";
 export { createAgyAcpModel } from "./agy-acp/model.js";

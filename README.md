@@ -118,6 +118,26 @@ export default defineAgent({
 Other providers compose the same way: route to your own instance when the
 selection names it, and delegate to Antigravity otherwise.
 
+## Reasoning
+
+agy streams its deliberation as `agent_thought_chunk` updates, which this model
+turns into AI SDK `reasoning` parts — so a UI that renders reasoning (eve's web
+scaffold does) shows it with no extra wiring.
+
+The **reasoning level** comes from the model id you pick. `agy models` lists
+level-suffixed slugs (`gemini-4-neon-xhigh`, `claude-opus-5-5-high`), and a
+suffixed id outranks any agent-wide `reasoning` setting: a deliberate pick is
+never silently overridden. Pass a bare family (`gemini-4-neon`) and the agent's
+`reasoning` setting applies instead — but only when agy offers that level for that
+model. Levels are validated against the option set agy advertises in `session/new`
+and `config_option_update`, and a level this model does not offer is reported as a
+stream warning rather than sent and quietly dropped.
+
+Reasoning is display-only. It comes from the stream and nowhere else: it is never
+sent back to any model, never scraped from agy's own state, and never synthesised.
+Models differ in how much they stream — some emit token-level chunks, some almost
+nothing — so an empty reasoning block is agy's behaviour, not a defect here.
+
 ## Requirements
 
 - Node 24+
@@ -159,12 +179,17 @@ npm test             # node --test against the built dist
 npm pack --dry-run   # inspect what would be published
 ```
 
-Releases are wired up. Bump and push, then publish a GitHub release for that tag:
+Releases publish from a `v*` tag through npm's trusted publishing (OIDC), so
+there is no token or secret anywhere in the loop:
 
 ```bash
-npm version patch     # or minor / major: commits and tags
-git push --follow-tags
+npm version patch --no-git-tag-version   # or minor / major: bumps package.json
+git commit -am "chore: <version>"
+git tag v<version>
+git push origin main && git push origin v<version>
 ```
 
-`.github/workflows/publish.yml` then publishes to npm from the release, with
-provenance, using the `NPM_TOKEN` repository secret. Add that secret first.
+The tag goes out on its own because `git push --follow-tags` only pushes
+*annotated* tags. `.github/workflows/publish.yml` then publishes with provenance;
+the trusted publisher configured on npmjs.com must name this repository and that
+workflow file.

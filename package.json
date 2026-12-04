@@ -1,6 +1,6 @@
 {
   "name": "@felipemm/antigravity-provider",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Run eve agents on Google Antigravity through the local agy CLI over ACP — no API key, no OAuth token handling — with a human-approval bridge.",
   "type": "module",
   "license": "MIT",
@@ -52,7 +52,7 @@
   "scripts": {
     "build": "node scripts/clean.mjs && tsc -p tsconfig.json",
     "clean": "node scripts/clean.mjs",
-    "test": "npm run build && node --test",
+    "test": "npm run build && node --test \"test/*.test.mjs\"",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "prepare": "node scripts/clean.mjs && tsc -p tsconfig.json",
     "prepublishOnly": "npm test"

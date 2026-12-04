@@ -13,16 +13,23 @@ import {
   AgyAcpClient,
   type AgyAcpClientOptions,
   type PendingPermission,
+  type SessionConfigOption,
   type SessionUpdate,
 } from "./client.js";
 import { flattenPrompt } from "./prompt.js";
+import { MODEL_OPTION, THOUGHT_LEVEL_OPTION, decideThoughtLevel } from "./reasoning.js";
 
 const TEXT_ID = "agy-text";
 const REASONING_ID = "agy-reasoning";
 const DEFAULT_APPROVAL_TOOL = "agy_permission";
 
 export interface AgyAcpModelOptions extends AgyAcpClientOptions {
-  /** agy model slug, e.g. `gemini-4-argon-high` (see `agy models`). */
+  /**
+   * agy model slug (see `agy models`), e.g. `gemini-4-neon-high`. A trailing
+   * reasoning level (`-low`/`-medium`/`-high`/`-xhigh`) also selects the level and
+   * outranks any agent-wide `reasoning` setting; pass a bare family
+   * (`gemini-4-neon`) to let that setting choose instead.
+   */
   modelId: string;
   /** Label reported to eve for telemetry. Defaults to `agy-acp`. */
   provider?: string;
@@ -86,13 +93,70 @@ export function createAgyAcpModel(options: AgyAcpModelOptions): AgyAcpModel {
   /** Latest ACP tool-call activity per session, used to label approvals. */
   const toolCalls = new Map<string, ToolCallInfo>();
 
-  async function openSession(call: LanguageModelV4CallOptions): Promise<string> {
+  async function openSession(
+    call: LanguageModelV4CallOptions,
+    warnings: SharedV4Warning[],
+  ): Promise<string> {
     await client.start();
     const sessionId = await client.newSession();
-    await setOption(client, sessionId, "model", options.modelId);
-    const thinking = thinkingFor(call.reasoning);
-    if (thinking) await setOption(client, sessionId, "thinking", thinking);
+    const advertised = await selectModel(sessionId, options.modelId, warnings);
+    await applyReasoningLevel(sessionId, options.modelId, advertised, call.reasoning, warnings);
     return sessionId;
+  }
+
+  /**
+   * Ask agy for a model. agy accepts level-suffixed aliases (`claude-opus-5-5-high`)
+   * and answers with the option set for whatever it settled on. A refusal is
+   * reported, because agy otherwise keeps its own default model and the turn
+   * looks fine while running something nobody asked for.
+   */
+  async function selectModel(
+    sessionId: string,
+    modelId: string,
+    warnings: SharedV4Warning[],
+  ): Promise<readonly SessionConfigOption[]> {
+    try {
+      return await client.setConfigOption(sessionId, MODEL_OPTION, modelId);
+    } catch (error) {
+      warnings.push({
+        type: "unsupported",
+        feature: "model",
+        details: `agy did not accept the model "${modelId}" (${errorMessage(error)}); it runs its own default model instead.`,
+      });
+      return client.configOptions(sessionId);
+    }
+  }
+
+  /** Apply the agent's reasoning setting, only where agy offers it and the pick is silent. */
+  async function applyReasoningLevel(
+    sessionId: string,
+    modelId: string,
+    advertised: readonly SessionConfigOption[],
+    reasoning: LanguageModelV4CallOptions["reasoning"],
+    warnings: SharedV4Warning[],
+  ): Promise<void> {
+    const decision = decideThoughtLevel({ modelId, reasoning, advertised });
+
+    if (decision.kind === "skip") return;
+
+    if (decision.kind === "not-offered") {
+      warnings.push({
+        type: "unsupported",
+        feature: "reasoning",
+        details: `"${modelId}" offers reasoning levels ${decision.offered.join(", ")}; the agent's "${decision.wanted}" was not applied.`,
+      });
+      return;
+    }
+
+    try {
+      await client.setConfigOption(sessionId, THOUGHT_LEVEL_OPTION, decision.level);
+    } catch (error) {
+      warnings.push({
+        type: "unsupported",
+        feature: "reasoning",
+        details: `agy refused reasoning level "${decision.level}" for "${modelId}" (${errorMessage(error)}).`,
+      });
+    }
   }
 
   function trackToolCalls(update: SessionUpdate, sessionId: string): void {
@@ -256,7 +320,7 @@ export function createAgyAcpModel(options: AgyAcpModelOptions): AgyAcpModel {
         };
       }
 
-      const sessionId = await openSession(call);
+      const sessionId = await openSession(call, warnings);
       const prompt = client.prompt(sessionId, flattenPrompt(call.prompt), call.abortSignal);
       const waiter = client.nextPermission(sessionId);
       let text = "";
@@ -318,7 +382,7 @@ export function createAgyAcpModel(options: AgyAcpModelOptions): AgyAcpModel {
         return makeStream(resume.sessionId, entry.prompt, warnings);
       }
 
-      const sessionId = await openSession(call);
+      const sessionId = await openSession(call, warnings);
       const prompt = client.prompt(sessionId, flattenPrompt(call.prompt), call.abortSignal);
       // Attach a no-op catch so a later rejection is not reported as unhandled
       // while the turn waits on a person.
@@ -378,35 +442,8 @@ function safeParse(text: string): unknown {
   }
 }
 
-async function setOption(
-  client: AgyAcpClient,
-  sessionId: string,
-  configId: string,
-  value: string,
-): Promise<void> {
-  try {
-    await client.setConfigOption(sessionId, configId, value);
-  } catch {
-    // The option id is a server detail; ignore an unknown-option error.
-  }
-}
-
-function thinkingFor(reasoning: LanguageModelV4CallOptions["reasoning"]): string | undefined {
-  switch (reasoning) {
-    case "minimal":
-    case "low":
-      return "Low";
-    case "medium":
-      return "Medium";
-    case "high":
-      return "High";
-    case "xhigh":
-      return "Extra";
-    case "max":
-      return "Max";
-    default:
-      return undefined;
-  }
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 function chunkText(update: SessionUpdate): string {
