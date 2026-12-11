@@ -29,6 +29,39 @@ describe("flattenPrompt", () => {
     assert.match(flattened, /Tool result:/);
   });
 
+  it("leaves out the tools it is told to omit, plumbing and all", () => {
+    const flattened = flattenPrompt(
+      [
+        {
+          role: "assistant",
+          content: [
+            { type: "text", text: "on it" },
+            {
+              type: "tool-call",
+              toolCallId: "1",
+              toolName: "agy_permission",
+              input: '{"requestId":7}',
+            },
+          ],
+        },
+        {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: "1",
+              toolName: "agy_permission",
+              output: { type: "text", value: "Approved" },
+            },
+          ],
+        },
+      ],
+      { omitToolNames: ["agy_permission"] },
+    );
+
+    assert.equal(flattened, "Assistant:\non it");
+  });
+
   it("does not replay reasoning back into the turn", () => {
     const flattened = flattenPrompt([
       { role: "assistant", content: [{ type: "reasoning", text: "secret thinking" }] },

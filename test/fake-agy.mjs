@@ -4,11 +4,15 @@
 //   - setting a model answers with the option set for that model;
 //   - an unknown option id is rejected with -32602 (`Unknown config option: …`);
 //   - a level the model does not offer is rejected with -32602;
-//   - a turn streams token-level `agent_thought_chunk` before `agent_message_chunk`.
+//   - a turn streams token-level `agent_thought_chunk` before `agent_message_chunk`;
+//   - a prompt asking to run something raises a permission request and leaves the
+//     turn pending until the decision arrives.
 // Requests are appended to $FAKE_AGY_LOG so a test can assert what we sent.
 import { appendFileSync, writeSync } from "node:fs";
 
 const LOG = process.env.FAKE_AGY_LOG;
+const SESSION_ID = "fake-session";
+const PERMISSION_ID = 9001;
 
 /** Reasoning levels the real server offers, per model family. */
 const LEVELS_PER_MODEL = {
@@ -20,12 +24,17 @@ const LEVELS_PER_MODEL = {
 
 let model = "gemini-4-neon";
 let level = "high";
+/** JSON-RPC id of the prompt left pending while a person decides. */
+let pendingPromptId = null;
 
 const send = (message) => writeSync(1, `${JSON.stringify(message)}\n`);
 
 function note(entry) {
   if (LOG) appendFileSync(LOG, `${JSON.stringify(entry)}\n`);
 }
+
+const emit = (update) =>
+  send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: SESSION_ID, update } });
 
 const configOptions = () => [
   {
@@ -50,7 +59,34 @@ const configOptions = () => [
   },
 ];
 
+/** Answer a request the client sent us (the permission decision). */
+function handleResponse(message) {
+  if (message.id !== PERMISSION_ID || pendingPromptId === null) return;
+
+  const outcome = message.result?.outcome;
+  const allowed =
+    outcome?.outcome === "selected" && String(outcome.optionId).startsWith("allow");
+  const promptId = pendingPromptId;
+  pendingPromptId = null;
+
+  emit({ sessionUpdate: "tool_call_update", toolCallId: "call-1", status: allowed ? "completed" : "failed" });
+  emit({
+    sessionUpdate: "agent_thought_chunk",
+    content: { type: "text", text: allowed ? "It ran, so report that. " : "It was denied. " },
+  });
+  emit({
+    sessionUpdate: "agent_message_chunk",
+    content: { type: "text", text: allowed ? "Ran it." : "Denied it." },
+  });
+  send({ jsonrpc: "2.0", id: promptId, result: { stopReason: "end_turn", usage: {} } });
+}
+
 function handle(message) {
+  if (message.method === undefined) {
+    handleResponse(message);
+    return;
+  }
+
   note({ method: message.method, params: message.params });
 
   switch (message.method) {
@@ -65,7 +101,7 @@ function handle(message) {
       return send({
         jsonrpc: "2.0",
         id: message.id,
-        result: { sessionId: "fake-session", configOptions: configOptions() },
+        result: { sessionId: SESSION_ID, configOptions: configOptions() },
       });
 
     case "session/set_config_option": {
@@ -109,13 +145,39 @@ function handle(message) {
     }
 
     case "session/prompt": {
-      const emit = (update) =>
-        send({
-          jsonrpc: "2.0",
-          method: "session/update",
-          params: { sessionId: "fake-session", update },
-        });
+      const text = (message.params?.prompt ?? [])
+        .map((part) => (part?.type === "text" ? part.text : ""))
+        .join(" ");
+
       emit({ sessionUpdate: "config_option_update", configOptions: configOptions() });
+
+      if (/\brun\b/.test(text)) {
+        emit({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "I should run that. " } });
+        emit({
+          sessionUpdate: "tool_call",
+          toolCallId: "call-1",
+          title: "run_command",
+          kind: "execute",
+          status: "pending",
+          rawInput: { CommandLine: "echo hi" },
+        });
+        // Leave the turn pending, like the real server does.
+        pendingPromptId = message.id;
+        return send({
+          jsonrpc: "2.0",
+          id: PERMISSION_ID,
+          method: "session/request_permission",
+          params: {
+            sessionId: SESSION_ID,
+            toolCall: { toolCallId: "call-1", title: "run_command", kind: "execute" },
+            options: [
+              { optionId: "allow-once", name: "Allow once", kind: "allow_once" },
+              { optionId: "reject-once", name: "Reject", kind: "reject_once" },
+            ],
+          },
+        });
+      }
+
       emit({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Let me think. " } });
       emit({
         sessionUpdate: "agent_thought_chunk",

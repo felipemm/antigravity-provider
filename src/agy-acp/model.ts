@@ -67,6 +67,11 @@ interface SuspendedTurn {
   permission: PendingPermission;
 }
 
+/** Result of trying to apply a person's approval to the turn that asked for it. */
+type ApprovalOutcome =
+  | { kind: "applied"; entry: SuspendedTurn }
+  | { kind: "unavailable"; reason: string };
+
 interface Resume {
   sessionId: string;
   requestId: number | string;
@@ -156,6 +161,26 @@ export function createAgyAcpModel(options: AgyAcpModelOptions): AgyAcpModel {
         feature: "reasoning",
         details: `agy refused reasoning level "${decision.level}" for "${modelId}" (${errorMessage(error)}).`,
       });
+    }
+  }
+
+  /**
+   * Answer a deferred approval. The pending turn lives in this process, so it is
+   * gone whenever the agent restarted, the session moved to another model
+   * instance, or the ACP process died. In that case the caller restarts the turn
+   * from the conversation history rather than failing the whole message.
+   */
+  function applyApproval(resume: Resume): ApprovalOutcome {
+    const entry = suspended.get(resume.sessionId);
+    if (!entry) {
+      return { kind: "unavailable", reason: "the turn that asked for it is no longer running" };
+    }
+    try {
+      client.respondPermission(entry.permission, resume.approved ? "allow" : "deny");
+      return { kind: "applied", entry };
+    } catch (error) {
+      suspended.delete(resume.sessionId);
+      return { kind: "unavailable", reason: errorMessage(error) };
     }
   }
 
@@ -291,37 +316,44 @@ export function createAgyAcpModel(options: AgyAcpModelOptions): AgyAcpModel {
       const resume = findApprovalResume(call.prompt, approvalTool);
 
       if (resume) {
-        const entry = suspended.get(resume.sessionId);
-        if (!entry) throw new Error(`agy-acp: no pending turn for session ${resume.sessionId}`);
-        client.respondPermission(entry.permission, resume.approved ? "allow" : "deny");
-        let text = "";
-        let reasoning = "";
-        const off = client.onUpdate(resume.sessionId, (update) => {
-          trackToolCalls(update, resume.sessionId);
-          if (update.sessionUpdate === "agent_message_chunk") text += chunkText(update);
-          else if (update.sessionUpdate === "agent_thought_chunk") reasoning += chunkText(update);
-        });
-        let stopReason = "end_turn";
-        try {
-          ({ stopReason } = await entry.prompt);
-        } finally {
-          off();
-          suspended.delete(resume.sessionId);
+        const approval = applyApproval(resume);
+
+        if (approval.kind === "applied") {
+          let text = "";
+          let reasoning = "";
+          const off = client.onUpdate(resume.sessionId, (update) => {
+            trackToolCalls(update, resume.sessionId);
+            if (update.sessionUpdate === "agent_message_chunk") text += chunkText(update);
+            else if (update.sessionUpdate === "agent_thought_chunk") reasoning += chunkText(update);
+          });
+          let stopReason = "end_turn";
+          try {
+            ({ stopReason } = await approval.entry.prompt);
+          } finally {
+            off();
+            suspended.delete(resume.sessionId);
+          }
+          const content: LanguageModelV4Content[] = [];
+          if (reasoning.length > 0) content.push({ type: "reasoning", text: reasoning });
+          if (text.length > 0) content.push({ type: "text", text });
+          return {
+            content,
+            finishReason: mapStopReason(stopReason),
+            usage: emptyUsage(),
+            warnings,
+            response: { timestamp: new Date(), modelId: options.modelId },
+          };
         }
-        const content: LanguageModelV4Content[] = [];
-        if (reasoning.length > 0) content.push({ type: "reasoning", text: reasoning });
-        if (text.length > 0) content.push({ type: "text", text });
-        return {
-          content,
-          finishReason: mapStopReason(stopReason),
-          usage: emptyUsage(),
-          warnings,
-          response: { timestamp: new Date(), modelId: options.modelId },
-        };
+
+        warnings.push(restartWarning(approval.reason));
       }
 
       const sessionId = await openSession(call, warnings);
-      const prompt = client.prompt(sessionId, flattenPrompt(call.prompt), call.abortSignal);
+      const prompt = client.prompt(
+        sessionId,
+        flattenPrompt(call.prompt, { omitToolNames: [approvalTool] }),
+        call.abortSignal,
+      );
       const waiter = client.nextPermission(sessionId);
       let text = "";
       let reasoning = "";
@@ -376,14 +408,19 @@ export function createAgyAcpModel(options: AgyAcpModelOptions): AgyAcpModel {
       const resume = findApprovalResume(call.prompt, approvalTool);
 
       if (resume) {
-        const entry = suspended.get(resume.sessionId);
-        if (!entry) throw new Error(`agy-acp: no pending turn for session ${resume.sessionId}`);
-        client.respondPermission(entry.permission, resume.approved ? "allow" : "deny");
-        return makeStream(resume.sessionId, entry.prompt, warnings);
+        const approval = applyApproval(resume);
+        if (approval.kind === "applied") {
+          return makeStream(resume.sessionId, approval.entry.prompt, warnings);
+        }
+        warnings.push(restartWarning(approval.reason));
       }
 
       const sessionId = await openSession(call, warnings);
-      const prompt = client.prompt(sessionId, flattenPrompt(call.prompt), call.abortSignal);
+      const prompt = client.prompt(
+        sessionId,
+        flattenPrompt(call.prompt, { omitToolNames: [approvalTool] }),
+        call.abortSignal,
+      );
       // Attach a no-op catch so a later rejection is not reported as unhandled
       // while the turn waits on a person.
       prompt.catch(() => {});
@@ -440,6 +477,14 @@ function safeParse(text: string): unknown {
   } catch {
     return undefined;
   }
+}
+
+/** Explains that a stale approval restarted the turn instead of failing it. */
+function restartWarning(reason: string): SharedV4Warning {
+  return {
+    type: "other",
+    message: `Approval could not be applied: ${reason}. The turn restarts from the conversation history, so the agent may ask for that permission again.`,
+  };
 }
 
 function errorMessage(error: unknown): string {
