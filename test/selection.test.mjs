@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 import {
   CLIENT_CONTEXT_PREFIX,
   createModelClientContext,
+  readClientContext,
   readModelSelection,
   stripClientContext,
 } from "../dist/models/selection.js";
@@ -80,6 +81,50 @@ describe("stripClientContext", () => {
     ];
 
     assert.deepEqual(stripClientContext(prompt), prompt);
+  });
+});
+
+describe("readClientContext", () => {
+  it("reads the model and the auto-approve flag together", () => {
+    const prompt = [contextMessage({ model: selection, autoApprove: true })];
+
+    assert.deepEqual(readClientContext(prompt), { model: selection, autoApprove: true });
+  });
+
+  it("lets a later explicit false override an earlier true", () => {
+    // Off has to survive: earlier turns' context messages stay in the conversation.
+    const prompt = [contextMessage({ autoApprove: true }), contextMessage({ autoApprove: false })];
+
+    assert.deepEqual(readClientContext(prompt), { autoApprove: false });
+  });
+
+  it("takes the newest value of each field independently", () => {
+    const prompt = [
+      contextMessage({ model: selection, autoApprove: true }),
+      contextMessage({ model: { provider: "genplat", model: "some-model" } }),
+    ];
+
+    assert.deepEqual(readClientContext(prompt), {
+      model: { provider: "genplat", model: "some-model" },
+      autoApprove: true,
+    });
+  });
+
+  it("is empty when there is no client context", () => {
+    assert.deepEqual(readClientContext([userMessage("hi")]), {});
+  });
+});
+
+describe("createModelClientContext with auto-approve", () => {
+  it("carries an explicit false, so turning it off wins over earlier turns", () => {
+    assert.deepEqual(createModelClientContext(selection, { autoApprove: false }), {
+      model: selection,
+      autoApprove: false,
+    });
+  });
+
+  it("carries the flag on its own when nothing is selected", () => {
+    assert.deepEqual(createModelClientContext(null, { autoApprove: true }), { autoApprove: true });
   });
 });
 

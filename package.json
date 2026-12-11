@@ -1,6 +1,6 @@
 {
   "name": "@felipemm/antigravity-provider",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Run eve agents on Google Antigravity through the local agy CLI over ACP — no API key, no OAuth token handling — with a human-approval bridge.",
   "type": "module",
   "license": "MIT",
@@ -46,6 +46,10 @@
     "./agy-permission": {
       "types": "./dist/tools/agy-permission.d.ts",
       "default": "./dist/tools/agy-permission.js"
+    },
+    "./agy-auto-approved": {
+      "types": "./dist/tools/agy-auto-approved.d.ts",
+      "default": "./dist/tools/agy-auto-approved.js"
     },
     "./package.json": "./package.json"
   },

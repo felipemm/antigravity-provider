@@ -22,6 +22,9 @@ import { MODEL_OPTION, THOUGHT_LEVEL_OPTION, decideThoughtLevel } from "./reason
 const TEXT_ID = "agy-text";
 const REASONING_ID = "agy-reasoning";
 const DEFAULT_APPROVAL_TOOL = "agy_permission";
+const DEFAULT_AUTO_APPROVED_TOOL = "agy_auto_approved";
+/** Provider-options namespace for this package's own per-call options. */
+const PROVIDER_OPTION_KEY = "agy";
 
 export interface AgyAcpModelOptions extends AgyAcpClientOptions {
   /**
@@ -38,6 +41,12 @@ export interface AgyAcpModelOptions extends AgyAcpClientOptions {
    * `agent/tools/` with `approval: always()` so the turn pauses for a person.
    */
   approvalTool?: string;
+  /**
+   * Name of the eve tool that records a call agy was allowed to run without
+   * asking. It must exist in `agent/tools/` with no `approval` policy, so eve
+   * runs it without pausing and the conversation keeps a record of what ran.
+   */
+  autoApprovedTool?: string;
 }
 
 export interface AgyAcpModel extends LanguageModelV4 {
@@ -46,14 +55,18 @@ export interface AgyAcpModel extends LanguageModelV4 {
   close(): Promise<void>;
 }
 
-/** Input of the `agy_permission` broker tool call. */
-interface ApprovalInput {
+/**
+ * Input of a broker tool call: the `agy_permission` approval, or the
+ * `agy_auto_approved` record of a call nobody was asked about.
+ */
+interface BrokerInput {
   sessionId: string;
   requestId: number | string;
   toolName: string;
   toolKind?: string;
   toolInput?: unknown;
-  options: Array<{ optionId: string; name?: string; kind?: string }>;
+  /** Only the approval broker carries the options a person chooses between. */
+  options?: Array<{ optionId: string; name?: string; kind?: string }>;
 }
 
 interface ToolCallInfo {
@@ -75,6 +88,9 @@ type ApprovalOutcome =
 interface Resume {
   sessionId: string;
   requestId: number | string;
+  /** Which broker tool paused the turn. */
+  kind: "permission" | "auto-approved";
+  /** Whether the call was answered; `false` when a person denied it. */
   approved: boolean;
 }
 
@@ -92,6 +108,7 @@ interface Resume {
  */
 export function createAgyAcpModel(options: AgyAcpModelOptions): AgyAcpModel {
   const approvalTool = options.approvalTool ?? DEFAULT_APPROVAL_TOOL;
+  const autoApprovedTool = options.autoApprovedTool ?? DEFAULT_AUTO_APPROVED_TOOL;
   const client = new AgyAcpClient({ ...options, deferPermissions: true });
   /** ACP turns waiting on a person, keyed by ACP session id. */
   const suspended = new Map<string, SuspendedTurn>();
@@ -193,7 +210,8 @@ export function createAgyAcpModel(options: AgyAcpModelOptions): AgyAcpModel {
     });
   }
 
-  function approvalInput(sessionId: string, permission: PendingPermission): ApprovalInput {
+  /** What the approval broker shows a person. */
+  function approvalInput(sessionId: string, permission: PendingPermission): BrokerInput {
     const info = toolCalls.get(sessionId);
     return {
       sessionId,
@@ -209,10 +227,23 @@ export function createAgyAcpModel(options: AgyAcpModelOptions): AgyAcpModel {
     };
   }
 
+  /** What the record tool receives: what ran, and nothing to decide. */
+  function autoApprovedInput(sessionId: string, permission: PendingPermission): BrokerInput {
+    const info = toolCalls.get(sessionId);
+    return {
+      sessionId,
+      requestId: permission.jsonrpcId,
+      toolName: info?.title ?? permission.toolCall?.title ?? "agy tool",
+      toolKind: info?.kind ?? permission.toolCall?.kind,
+      toolInput: info?.rawInput,
+    };
+  }
+
   function makeStream(
     sessionId: string,
     prompt: Promise<{ stopReason: string }>,
     warnings: SharedV4Warning[],
+    autoApprove: boolean,
   ): LanguageModelV4StreamResult {
     const stream = new ReadableStream<LanguageModelV4StreamPart>({
       start: async (controller) => {
@@ -260,15 +291,22 @@ export function createAgyAcpModel(options: AgyAcpModelOptions): AgyAcpModel {
               finishReason: mapStopReason(outcome.stopReason),
             });
           } else {
-            // Leave the ACP turn pending; eve resumes it after the approval.
+            // Leave the ACP turn pending; the next model call resumes it. With
+            // auto-approve on nobody is asked: the call is recorded through a tool
+            // eve runs without a gate, and the resume answers agy itself. Keeping
+            // the turn pending is also why nothing agy emits during the round trip
+            // is lost.
             suspended.set(sessionId, { prompt, permission: outcome.permission });
-            const input = approvalInput(sessionId, outcome.permission);
-            const toolCallId = `agy-approval-${outcome.permission.jsonrpcId}`;
+            const toolName = autoApprove ? autoApprovedTool : approvalTool;
+            const input = autoApprove
+              ? autoApprovedInput(sessionId, outcome.permission)
+              : approvalInput(sessionId, outcome.permission);
+            const toolCallId = `${autoApprove ? "agy-auto" : "agy-approval"}-${outcome.permission.jsonrpcId}`;
             const encoded = JSON.stringify(input);
             controller.enqueue({
               type: "tool-input-start",
               id: toolCallId,
-              toolName: approvalTool,
+              toolName,
               dynamic: true,
             });
             controller.enqueue({ type: "tool-input-delta", id: toolCallId, delta: encoded });
@@ -276,13 +314,16 @@ export function createAgyAcpModel(options: AgyAcpModelOptions): AgyAcpModel {
             controller.enqueue({
               type: "tool-call",
               toolCallId,
-              toolName: approvalTool,
+              toolName,
               input: encoded,
             });
             controller.enqueue({
               type: "finish",
               usage: emptyUsage(),
-              finishReason: { unified: "tool-calls", raw: "permission-required" },
+              finishReason: {
+                unified: "tool-calls",
+                raw: autoApprove ? "auto-approved" : "permission-required",
+              },
             });
           }
         } catch (error) {
@@ -312,8 +353,9 @@ export function createAgyAcpModel(options: AgyAcpModelOptions): AgyAcpModel {
     close: () => client.close(),
 
     async doGenerate(call: LanguageModelV4CallOptions) {
-      const warnings = unsupportedWarnings(call, approvalTool);
-      const resume = findApprovalResume(call.prompt, approvalTool);
+      const warnings = unsupportedWarnings(call, [approvalTool, autoApprovedTool]);
+      const autoApprove = autoApproveRequested(call);
+      const resume = findResume(call.prompt, { permission: approvalTool, auto: autoApprovedTool });
 
       if (resume) {
         const approval = applyApproval(resume);
@@ -345,13 +387,13 @@ export function createAgyAcpModel(options: AgyAcpModelOptions): AgyAcpModel {
           };
         }
 
-        warnings.push(restartWarning(approval.reason));
+        warnings.push(restartWarning(resume.kind, approval.reason));
       }
 
       const sessionId = await openSession(call, warnings);
       const prompt = client.prompt(
         sessionId,
-        flattenPrompt(call.prompt, { omitToolNames: [approvalTool] }),
+        flattenPrompt(call.prompt, { omitToolNames: [approvalTool, autoApprovedTool] }),
         call.abortSignal,
       );
       const waiter = client.nextPermission(sessionId);
@@ -370,17 +412,23 @@ export function createAgyAcpModel(options: AgyAcpModelOptions): AgyAcpModel {
         ]);
         if (outcome.kind === "permission") {
           suspended.set(sessionId, { prompt, permission: outcome.permission });
-          const input = approvalInput(sessionId, outcome.permission);
+          const toolName = autoApprove ? autoApprovedTool : approvalTool;
+          const input = autoApprove
+            ? autoApprovedInput(sessionId, outcome.permission)
+            : approvalInput(sessionId, outcome.permission);
           return {
             content: [
               {
                 type: "tool-call",
-                toolCallId: `agy-approval-${outcome.permission.jsonrpcId}`,
-                toolName: approvalTool,
+                toolCallId: `${autoApprove ? "agy-auto" : "agy-approval"}-${outcome.permission.jsonrpcId}`,
+                toolName,
                 input: JSON.stringify(input),
               },
             ],
-            finishReason: { unified: "tool-calls", raw: "permission-required" },
+            finishReason: {
+              unified: "tool-calls",
+              raw: autoApprove ? "auto-approved" : "permission-required",
+            },
             usage: emptyUsage(),
             warnings,
             response: { timestamp: new Date(), modelId: options.modelId },
@@ -404,71 +452,80 @@ export function createAgyAcpModel(options: AgyAcpModelOptions): AgyAcpModel {
     },
 
     async doStream(call: LanguageModelV4CallOptions) {
-      const warnings = unsupportedWarnings(call, approvalTool);
-      const resume = findApprovalResume(call.prompt, approvalTool);
+      const warnings = unsupportedWarnings(call, [approvalTool, autoApprovedTool]);
+      const autoApprove = autoApproveRequested(call);
+      const resume = findResume(call.prompt, { permission: approvalTool, auto: autoApprovedTool });
 
       if (resume) {
         const approval = applyApproval(resume);
         if (approval.kind === "applied") {
-          return makeStream(resume.sessionId, approval.entry.prompt, warnings);
+          return makeStream(resume.sessionId, approval.entry.prompt, warnings, autoApprove);
         }
-        warnings.push(restartWarning(approval.reason));
+        warnings.push(restartWarning(resume.kind, approval.reason));
       }
 
       const sessionId = await openSession(call, warnings);
       const prompt = client.prompt(
         sessionId,
-        flattenPrompt(call.prompt, { omitToolNames: [approvalTool] }),
+        flattenPrompt(call.prompt, { omitToolNames: [approvalTool, autoApprovedTool] }),
         call.abortSignal,
       );
       // Attach a no-op catch so a later rejection is not reported as unhandled
       // while the turn waits on a person.
       prompt.catch(() => {});
-      return makeStream(sessionId, prompt, warnings);
+      return makeStream(sessionId, prompt, warnings, autoApprove);
     },
   };
 }
 
-/** Find the AI SDK tool call/result pair for our approval broker, if present. */
-function findApprovalResume(prompt: LanguageModelV4Prompt, approvalTool: string): Resume | undefined {
+/** Find the broker tool call/result pair our model emitted, if the prompt has one. */
+function findResume(
+  prompt: LanguageModelV4Prompt,
+  tools: { permission: string; auto: string },
+): Resume | undefined {
   let callId: string | undefined;
   let sessionId: string | undefined;
   let requestId: number | string | undefined;
-  let approved: boolean | undefined;
+  let kind: Resume["kind"] | undefined;
+  let approved = false;
+  let answered = false;
 
   for (const message of prompt) {
     if (message.role !== "assistant" && message.role !== "tool") continue;
     for (const part of message.content) {
-      if (part.type === "tool-call" && part.toolName === approvalTool) {
-        const parsed = parseApprovalInput(part.input);
+      if (part.type === "tool-call") {
+        if (part.toolName !== tools.permission && part.toolName !== tools.auto) continue;
+        const parsed = parseBrokerInput(part.input);
         if (!parsed) continue;
         callId = part.toolCallId;
         sessionId = parsed.sessionId;
         requestId = parsed.requestId;
-      } else if (
-        part.type === "tool-result" &&
-        part.toolName === approvalTool &&
-        part.toolCallId === callId
-      ) {
+        kind = part.toolName === tools.auto ? "auto-approved" : "permission";
+      } else if (part.type === "tool-result") {
+        if (part.toolName !== tools.permission && part.toolName !== tools.auto) continue;
+        if (part.toolCallId !== callId) continue;
+        answered = true;
         approved = part.output.type !== "execution-denied";
       }
     }
   }
 
   if (callId === undefined || sessionId === undefined || requestId === undefined) return undefined;
-  if (approved === undefined) return undefined;
-  return { sessionId, requestId, approved };
+  if (kind === undefined) return undefined;
+  // Unanswered, the call is still waiting: a later model call carries the result.
+  if (!answered) return undefined;
+  return { sessionId, requestId, kind, approved };
 }
 
-function parseApprovalInput(input: unknown): ApprovalInput | undefined {
+function parseBrokerInput(input: unknown): BrokerInput | undefined {
   const value = typeof input === "string" ? safeParse(input) : input;
   if (typeof value !== "object" || value === null) return undefined;
-  const candidate = value as Partial<ApprovalInput>;
+  const candidate = value as Partial<BrokerInput>;
   if (typeof candidate.sessionId !== "string") return undefined;
   if (typeof candidate.requestId !== "number" && typeof candidate.requestId !== "string") {
     return undefined;
   }
-  return candidate as ApprovalInput;
+  return candidate as BrokerInput;
 }
 
 function safeParse(text: string): unknown {
@@ -479,12 +536,19 @@ function safeParse(text: string): unknown {
   }
 }
 
-/** Explains that a stale approval restarted the turn instead of failing it. */
-function restartWarning(reason: string): SharedV4Warning {
+/** Explains that a stale pause restarted the turn instead of failing it. */
+function restartWarning(kind: Resume["kind"], reason: string): SharedV4Warning {
+  const subject = kind === "auto-approved" ? "The finished call" : "The approval";
   return {
     type: "other",
-    message: `Approval could not be applied: ${reason}. The turn restarts from the conversation history, so the agent may ask for that permission again.`,
+    message: `${subject} could not be applied: ${reason}. The turn restarts from the conversation history, so the agent may run it again.`,
   };
+}
+
+/** Whether this call asked to let agy's tool calls run without a person. */
+function autoApproveRequested(call: LanguageModelV4CallOptions): boolean {
+  const options = call.providerOptions?.[PROVIDER_OPTION_KEY];
+  return options?.autoApprovePermissions === true;
 }
 
 function errorMessage(error: unknown): string {
@@ -530,15 +594,15 @@ function emptyUsage(): LanguageModelV4Usage {
 
 function unsupportedWarnings(
   call: LanguageModelV4CallOptions,
-  approvalTool: string,
+  brokerTools: readonly string[],
 ): SharedV4Warning[] {
   const warnings: SharedV4Warning[] = [];
-  const otherTools = (call.tools ?? []).filter((tool) => tool.name !== approvalTool);
+  const otherTools = (call.tools ?? []).filter((tool) => !brokerTools.includes(tool.name));
   if (otherTools.length > 0) {
     warnings.push({
       type: "unsupported",
       feature: "tools",
-      details: `agy runs its own agent loop; ${otherTools.length} eve tool definition(s) are not forwarded. Only "${approvalTool}" is used, to gate agy's own tool calls.`,
+      details: `agy runs its own agent loop; ${otherTools.length} eve tool definition(s) are not forwarded. Only the broker tools are used (${brokerTools.join(", ")}), to gate and record agy's own tool calls.`,
     });
   }
   if (call.responseFormat && call.responseFormat.type === "json") {

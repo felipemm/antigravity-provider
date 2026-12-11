@@ -124,7 +124,7 @@ describe("approval resume", () => {
       const warnings = warningsOf(parts);
       assert.equal(warnings.length, 1);
       assert.equal(warnings[0].type, "other");
-      assert.match(warnings[0].message, /Approval could not be applied/);
+      assert.match(warnings[0].message, /The approval could not be applied/);
       assert.match(warnings[0].message, /no longer running/);
 
       // It restarted rather than failed: a fresh session answered the prompt.

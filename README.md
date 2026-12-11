@@ -138,6 +138,42 @@ sent back to any model, never scraped from agy's own state, and never synthesise
 Models differ in how much they stream — some emit token-level chunks, some almost
 nothing — so an empty reasoning block is agy's behaviour, not a defect here.
 
+## Auto-approve agy's tool calls (optional)
+
+Register the record tool alongside the approval broker:
+
+```ts title="agent/tools/agy_auto_approved.ts"
+import { defineAgyAutoApprovedTool } from "@felipemm/antigravity-provider";
+
+export default defineAgyAutoApprovedTool();
+```
+
+Then opt a turn in through the same client context the model selection rides on:
+
+```ts
+await agent.send(text, {
+  clientContext: createModelClientContext(selection, { autoApprove: true }),
+});
+```
+
+With it on, a permission request is answered for the person and recorded as an
+`agy_auto_approved` tool call rather than pausing on `agy_permission`. The ACP turn
+still waits for that record to come back, so nothing agy emits during the round
+trip is lost — only the person is skipped, and the conversation keeps a line saying
+what ran. Send `autoApprove: false` to switch back; carry the field every turn, so
+a later `false` overrides the earlier turns whose context messages are still in the
+conversation.
+
+Composing your own router instead of the selection helpers? It is one provider
+option:
+
+```ts
+await model.doStream({
+  prompt,
+  providerOptions: { agy: { autoApprovePermissions: true } },
+});
+```
+
 ## Requirements
 
 - Node 24+
@@ -147,10 +183,11 @@ nothing — so an empty reasoning block is agy's behaviour, not a defect here.
 
 | Import | Contents | Safe in the browser |
 | --- | --- | --- |
-| `@felipemm/antigravity-provider` | `createAgyAcpModel`, `AgyAcpClient`, `flattenPrompt`, `listModels`, selection helpers, `defineAgyPermissionTool` | no |
+| `@felipemm/antigravity-provider` | `createAgyAcpModel`, `AgyAcpClient`, `flattenPrompt`, `listModels`, selection helpers, `defineAgyPermissionTool`, `defineAgyAutoApprovedTool` | no |
 | `@felipemm/antigravity-provider/models` | `listModels` and the selection helpers, without the eve tool | no |
-| `@felipemm/antigravity-provider/selection` | `ModelSelection`, `createModelClientContext`, parsing helpers | **yes** |
+| `@felipemm/antigravity-provider/selection` | `ModelSelection`, `ClientContext`, `createModelClientContext`, parsing helpers | **yes** |
 | `@felipemm/antigravity-provider/agy-permission` | `defineAgyPermissionTool` | no |
+| `@felipemm/antigravity-provider/agy-auto-approved` | `defineAgyAutoApprovedTool` | no |
 
 ## Environment
 

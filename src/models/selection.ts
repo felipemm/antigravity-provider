@@ -16,20 +16,53 @@ export type ModelSelection = {
   model: string;
 };
 
+/** Everything one turn's client context carries. */
+export interface ClientContext {
+  /** The model this turn should run on. */
+  model?: ModelSelection;
+  /**
+   * Run agy's tool calls without asking anyone, for this turn. The client always
+   * sends the field — including `false` — so switching it off overrides the
+   * earlier turns whose context messages are still in the conversation.
+   */
+  autoApprove?: boolean;
+}
+
+/** The last value each field carries, newest first. */
+export function readClientContext(prompt: LanguageModelV4Prompt): ClientContext {
+  const context: ClientContext = {};
+
+  for (const payload of clientContextPayloads(prompt)) {
+    const candidate = payload as { model?: unknown; autoApprove?: unknown };
+    if (context.model === undefined && isModelSelection(candidate.model)) {
+      context.model = candidate.model;
+    }
+    if (context.autoApprove === undefined && typeof candidate.autoApprove === "boolean") {
+      context.autoApprove = candidate.autoApprove;
+    }
+    if (context.model !== undefined && context.autoApprove !== undefined) break;
+  }
+
+  return context;
+}
+
 /** The last model selection in the prompt, if the client sent one. */
 export function readModelSelection(prompt: LanguageModelV4Prompt): ModelSelection | undefined {
+  return readClientContext(prompt).model;
+}
+
+/** Client context payloads, newest first. */
+function* clientContextPayloads(prompt: LanguageModelV4Prompt): Generator<unknown> {
   for (let index = prompt.length - 1; index >= 0; index -= 1) {
     const message = prompt[index];
     if (message.role !== "user") continue;
-    for (const part of message.content) {
-      if (part.type !== "text") continue;
-      const payload = clientContextPayload(part.text);
-      if (payload === undefined) continue;
-      const selection = (payload as { model?: unknown }).model;
-      if (isModelSelection(selection)) return selection;
+    for (let part = message.content.length - 1; part >= 0; part -= 1) {
+      const content = message.content[part];
+      if (content.type !== "text") continue;
+      const payload = clientContextPayload(content.text);
+      if (payload !== undefined) yield payload;
     }
   }
-  return undefined;
 }
 
 /**
@@ -68,11 +101,16 @@ function isModelSelection(value: unknown): value is ModelSelection {
 }
 
 /**
- * The per-turn client context that tells the router which model to use. Safe to
- * import from the browser: this module has no Node dependencies.
+ * The per-turn client context that tells the router which model to use and
+ * whether this turn may run agy's tools without asking. Safe to import from the
+ * browser: this module has no Node dependencies.
  */
 export function createModelClientContext(
   selection: ModelSelection | null,
-): { model: ModelSelection } | undefined {
-  return selection ? { model: selection } : undefined;
+  options: { autoApprove?: boolean } = {},
+): ClientContext | undefined {
+  const context: ClientContext = {};
+  if (selection) context.model = selection;
+  if (typeof options.autoApprove === "boolean") context.autoApprove = options.autoApprove;
+  return context.model === undefined && context.autoApprove === undefined ? undefined : context;
 }
