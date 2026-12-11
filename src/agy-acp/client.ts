@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { childEnvironment, type ChildEnvironmentOptions } from "./environment.js";
 
 /**
  * Minimal Agent Client Protocol (ACP) v1 client over stdio.
@@ -34,13 +35,20 @@ export interface SessionConfigOption {
   options?: Array<{ value: string; name?: string }>;
 }
 
-export interface AgyAcpClientOptions {
+export interface AgyAcpClientOptions extends ChildEnvironmentOptions {
   /** Executable to run. Defaults to `agy`. */
   command?: string;
   /** Arguments after the executable. Defaults to `["acp"]`. */
   args?: string[];
   /** Working directory for the ACP process. Defaults to `process.cwd()`. */
   cwd?: string;
+  /**
+   * ACP auth method to authenticate with before the first session, as advertised by
+   * `agy` in the `initialize` reply (see `authMethods`). Needed for a headless
+   * profile: `gemini-api-key` and `agent-platform` complete without a browser, while
+   * the browser and device-code methods cannot finish inside a server process.
+   */
+  authMethodId?: string;
   /**
    * How to answer `session/request_permission` for agy's own tool calls.
    * Return an `optionId`, `"cancel"`, or `undefined` to use the default
@@ -79,6 +87,7 @@ export class AgyAcpClient {
   #queuedPermissions = new Map<string, PendingPermission[]>();
   #permissionWaiters = new Map<string, Array<(permission: PendingPermission) => void>>();
   #configOptions = new Map<string, SessionConfigOption[]>();
+  #authenticated = false;
   #authMethods: Array<Record<string, unknown>> = [];
   #agentCapabilities: Record<string, unknown> = {};
   #stderrTail: string[] = [];
@@ -113,6 +122,9 @@ export class AgyAcpClient {
 
     const child = spawn(this.#options.command ?? "agy", this.#options.args ?? ["acp"], {
       cwd: this.#options.cwd ?? process.cwd(),
+      // The host environment is inherited minus the credential names that would
+      // otherwise outrank the sign-in agy was configured with; see environment.ts.
+      env: childEnvironment(process.env, this.#options),
       stdio: ["pipe", "pipe", "pipe"],
     });
     this.#child = child;
@@ -156,6 +168,40 @@ export class AgyAcpClient {
 
     this.#authMethods = result?.authMethods ?? [];
     this.#agentCapabilities = result?.agentCapabilities ?? {};
+  }
+
+  /**
+   * Authenticate with `agy`, using one of the methods it advertised at initialize.
+   *
+   * Called once before the first session when `authMethodId` is set; calling it again
+   * does nothing. Only a method the agent runs itself (`type` absent or `"agent"`) is
+   * usable here — a browser or device-code flow has nowhere to complete in a server
+   * process.
+   */
+  async authenticate(methodId?: string): Promise<void> {
+    if (this.#authenticated) return;
+    await this.start();
+
+    const wanted = (methodId ?? this.#options.authMethodId)?.trim();
+    if (!wanted) return;
+
+    const method = this.#authMethods.find((candidate) => String(candidate.id) === wanted);
+    if (this.#authMethods.length > 0 && method === undefined) {
+      const advertised = this.#authMethods.map((candidate) => String(candidate.id)).join(", ");
+      throw new Error(
+        `agy acp did not advertise auth method "${wanted}" (advertised: ${advertised})`,
+      );
+    }
+
+    const type = method?.type;
+    if (typeof type === "string" && type !== "agent") {
+      throw new Error(
+        `agy acp auth method "${wanted}" needs ${type} authentication, which cannot complete in a server process`,
+      );
+    }
+
+    await this.request("authenticate", { methodId: wanted });
+    this.#authenticated = true;
   }
 
   /** Create an ACP session. Returns its `sessionId`. */

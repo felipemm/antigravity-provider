@@ -91,11 +91,35 @@ function handle(message) {
 
   switch (message.method) {
     case "initialize":
+      // Booleans for credentials: the log must never hold a secret.
+      note({
+        method: "env",
+        params: {
+          AGY_CLI_DISABLE_AUTO_UPDATE: process.env.AGY_CLI_DISABLE_AUTO_UPDATE ?? null,
+          GEMINI_HOME: process.env.GEMINI_HOME ?? null,
+          GEMINI_API_KEY: process.env.GEMINI_API_KEY !== undefined,
+          GOOGLE_CLOUD_PROJECT: process.env.GOOGLE_CLOUD_PROJECT !== undefined,
+          FAKE_AGY_SENTINEL: process.env.FAKE_AGY_SENTINEL ?? null,
+        },
+      });
       return send({
         jsonrpc: "2.0",
         id: message.id,
-        result: { protocolVersion: 1, authMethods: [], agentCapabilities: {} },
+        result: {
+          protocolVersion: 1,
+          agentCapabilities: {},
+          // One method the agent runs itself, one without a type, and one that can
+          // only finish outside a server process.
+          authMethods: [
+            { id: "oauth-personal", name: "Google account", type: "agent" },
+            { id: "gemini-api-key", name: "Gemini API key" },
+            { id: "device-code", name: "Device code", type: "terminal" },
+          ],
+        },
       });
+
+    case "authenticate":
+      return send({ jsonrpc: "2.0", id: message.id, result: {} });
 
     case "session/new":
       return send({

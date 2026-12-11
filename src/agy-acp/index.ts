@@ -1,4 +1,6 @@
 export { AgyAcpClient } from "./client.js";
+export { childEnvironment, DEFAULT_ENV_BLOCKLIST } from "./environment.js";
+export type { ChildEnvironmentOptions } from "./environment.js";
 export type {
   AgyAcpClientOptions,
   PendingPermission,

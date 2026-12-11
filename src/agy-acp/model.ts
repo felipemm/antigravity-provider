@@ -120,6 +120,9 @@ export function createAgyAcpModel(options: AgyAcpModelOptions): AgyAcpModel {
     warnings: SharedV4Warning[],
   ): Promise<string> {
     await client.start();
+    // No-op unless an auth method is configured; a headless profile needs this
+    // before the first session. See `authMethodId`.
+    await client.authenticate();
     const sessionId = await client.newSession();
     const advertised = await selectModel(sessionId, options.modelId, warnings);
     await applyReasoningLevel(sessionId, options.modelId, advertised, call.reasoning, warnings);

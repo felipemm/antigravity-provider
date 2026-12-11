@@ -174,6 +174,53 @@ await model.doStream({
 });
 ```
 
+## Configuring how `agy` runs
+
+`createAgyAcpModel` (and `AgyAcpClient`) accept these; they matter most for headless
+use — a container or a CI job — where nothing can prompt a browser.
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `command` / `args` | `agy` / `["acp"]` | The executable to spawn |
+| `cwd` | `process.cwd()` | Working directory for the ACP process |
+| `env` | — | Extra variables for the child; `undefined` removes one |
+| `envBlocklist` | `DEFAULT_ENV_BLOCKLIST` | Names stripped from the inherited environment |
+| `geminiHome` | — | Isolate agy's profile by setting `GEMINI_HOME` |
+| `disableAutoUpdate` | `true` | Sets `AGY_CLI_DISABLE_AUTO_UPDATE` so a turn can't update mid-run |
+| `authMethodId` | — | ACP auth method to authenticate with before the first session |
+
+**The child environment is scrubbed by default.** `agy` prefers `GEMINI_API_KEY`
+and the `GOOGLE_*` variables over the sign-in it was configured with, so an exported
+copy silently outranks it. Everything in `DEFAULT_ENV_BLOCKLIST` is dropped, and you
+put back exactly what you mean:
+
+```ts
+createAgyAcpModel({
+  modelId: "gemini-4-neon",
+  env: { GEMINI_API_KEY: process.env.MY_GEMINI_KEY ?? "" }, // deliberate, not ambient
+  // envBlocklist: [],                                     // or inherit everything
+});
+```
+
+**Headless sign-in.** After `initialize`, agy advertises its auth methods on
+`client.authMethods`. Set `authMethodId` and the client authenticates before the first
+session. Only a method the agent runs itself (`type` absent or `"agent"`) can finish
+in a server process: `gemini-api-key` and `agent-platform` need no browser, while
+`oauth-personal` and `oauth-business` do.
+
+```ts
+createAgyAcpModel({
+  modelId: "gemini-4-neon",
+  authMethodId: "gemini-api-key",
+  env: { GEMINI_API_KEY: key },
+});
+```
+
+One caveat on isolated profiles: agy keeps Google sign-ins in a single OS keyring
+entry per user unless it believes it runs over SSH, so `geminiHome` alone may not
+separate a personal OAuth sign-in. A profile created fresh in a container has no
+sign-in at all — which is what the key-based methods are for.
+
 ## Requirements
 
 - Node 24+
@@ -183,7 +230,7 @@ await model.doStream({
 
 | Import | Contents | Safe in the browser |
 | --- | --- | --- |
-| `@felipemm/antigravity-provider` | `createAgyAcpModel`, `AgyAcpClient`, `flattenPrompt`, `listModels`, selection helpers, `defineAgyPermissionTool`, `defineAgyAutoApprovedTool` | no |
+| `@felipemm/antigravity-provider` | `createAgyAcpModel`, `AgyAcpClient`, `childEnvironment`, `flattenPrompt`, `listModels`, selection helpers, `defineAgyPermissionTool`, `defineAgyAutoApprovedTool` | no |
 | `@felipemm/antigravity-provider/models` | `listModels` and the selection helpers, without the eve tool | no |
 | `@felipemm/antigravity-provider/selection` | `ModelSelection`, `ClientContext`, `createModelClientContext`, parsing helpers | **yes** |
 | `@felipemm/antigravity-provider/agy-permission` | `defineAgyPermissionTool` | no |
